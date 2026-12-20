@@ -11,7 +11,8 @@ const LENGTH = /^(-?(?:\d+|\d*\.\d+))(px|rem)$/;
 
 function parseLength(value: CssLength): { value: number; unit: "px" | "rem" } {
   const match = LENGTH.exec(value.trim());
-  if (!match) throw new Error(`Typography generator supports px and rem anchors; received "${value}".`);
+  if (!match)
+    throw new Error(`Typography generator supports px and rem anchors; received "${value}".`);
   return { value: Number(match[1]), unit: match[2] as "px" | "rem" };
 }
 
@@ -108,6 +109,33 @@ export function deriveTypographyGeneratorFromRecipes(
   return next;
 }
 
+/** Preserves authored settings and derives only entries missing for current typography types. */
+export function completeTypographyGeneratorSettings(
+  source: StyleflowProjectSource,
+): TypographyGeneratorSettings {
+  const missing = source.typography.types.filter(
+    (type) => !source.typography.generator.byType[type.id],
+  );
+  if (missing.length === 0) return source.typography.generator;
+  const derived = deriveTypographyGeneratorFromRecipes(source).typography.generator.byType;
+  return {
+    ...source.typography.generator,
+    byType: {
+      ...source.typography.generator.byType,
+      ...Object.fromEntries(
+        missing.map((type) => {
+          const settings = derived[type.id];
+          if (!settings)
+            throw new Error(
+              `Unable to derive typography generator settings for type "${type.id}".`,
+            );
+          return [type.id, settings];
+        }),
+      ),
+    },
+  };
+}
+
 export function fluidClamp(
   start: CssLength,
   end: CssLength,
@@ -132,7 +160,8 @@ function resolvedAnchors(
   return breakpoints.map((breakpoint) => {
     const value = settings?.anchorsByBreakpoint[breakpoint.id];
     if (value && "max" in value) previous = value;
-    if (!previous) throw new Error(`Type generator requires concrete anchors at "${breakpoint.id}".`);
+    if (!previous)
+      throw new Error(`Type generator requires concrete anchors at "${breakpoint.id}".`);
     return previous;
   });
 }

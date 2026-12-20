@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyDraftOperations,
+  completeTypographyGeneratorSettings,
   compileProject,
   createPresetSource,
   evaluateFigmaTarget,
@@ -78,7 +79,9 @@ describe("Typography vNext", () => {
     expect(first.source.typography.types.every((type) => type.enabledWeightIds.length === 3)).toBe(
       true,
     );
-    expect(first.source.typography.types.find((type) => type.id === "code")!.variants).toMatchObject([
+    expect(
+      first.source.typography.types.find((type) => type.id === "code")!.variants,
+    ).toMatchObject([
       { id: "sm", order: 0 },
       { id: "md", order: 1 },
     ]);
@@ -147,9 +150,7 @@ describe("Typography vNext", () => {
 
   it("interpolates largest to smallest and emits piecewise fluid clamps", () => {
     expect(interpolateTypographyScale("4rem", "1rem", 3)).toEqual(["4rem", "2rem", "1rem"]);
-    expect(fluidClamp("1rem", "2rem", 0, 640)).toBe(
-      "clamp(1rem, calc(1rem + 2.5vw), 2rem)",
-    );
+    expect(fluidClamp("1rem", "2rem", 0, 640)).toBe("clamp(1rem, calc(1rem + 2.5vw), 2rem)");
     const source = createPresetSource();
     source.typography.generator.byType.body!.mode = "fluid";
     source.typography.generator.byType.body!.anchorsByBreakpoint.sm = {
@@ -182,5 +183,51 @@ describe("Typography vNext", () => {
       },
     ]);
     expect(next.typography.recipes[0]!.valuesByBreakpoint.xs!.fontSize).toEqual({ value: "9rem" });
+  });
+
+  it("keeps generator settings complete across typography type lifecycle operations", () => {
+    const source = createPresetSource();
+    const created = applyDraftOperations(source, [
+      {
+        type: "upsert-typography-type",
+        typographyType: {
+          id: "heading-alternative",
+          label: "Heading alternative",
+          group: "heading",
+          fontSlotId: source.typography.fontSlots[0]!.id,
+          variants: [{ id: "default", label: "Default", order: 0, enabled: true }],
+          enabledWeightIds: ["default", "strong"],
+          enabled: true,
+        },
+      },
+    ]);
+    expect(created.typography.generator.byType["heading-alternative"]).toBeDefined();
+    expect(() => generateTypographyRecipes(created)).not.toThrow();
+    expect(validateProjectSource(created).valid).toBe(true);
+
+    const incomplete = structuredClone(created);
+    delete incomplete.typography.generator.byType["heading-alternative"];
+    expect(validateProjectSource(incomplete)).toMatchObject({
+      valid: true,
+      diagnostics: [
+        expect.objectContaining({
+          code: "SF_TYPOGRAPHY_GENERATOR_SETTINGS_MISSING",
+          severity: "warning",
+          blocking: false,
+        }),
+      ],
+    });
+    expect(() =>
+      generateTypographyRecipes(incomplete, completeTypographyGeneratorSettings(incomplete)),
+    ).not.toThrow();
+
+    const removed = applyDraftOperations(created, [
+      {
+        type: "delete-typography-type",
+        typeId: "heading-alternative",
+        replacementTypeId: "heading",
+      },
+    ]);
+    expect(removed.typography.generator.byType["heading-alternative"]).toBeUndefined();
   });
 });

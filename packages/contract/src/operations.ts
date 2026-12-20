@@ -1,6 +1,7 @@
 import { compileProject, listCandidateTokenReferences } from "./compiler";
 import { contrastRatio, generateColorRamp, renderOklchSource } from "./color";
 import { DEFAULT_INTENSITY_LEVELS } from "./preset";
+import { completeTypographyGeneratorSettings } from "./typography-generator";
 import type {
   ColorRamp,
   DraftOperation,
@@ -385,6 +386,133 @@ function reconcileInteractionMappings(source: StyleflowProjectSource): void {
     }
 }
 
+/*
+ * Rewrites a token reference only where a whole string value or object key
+ * equals it, so `color.main.soft-1` never touches `color.main.soft-10`. When a
+ * renamed key collides with an existing one, the existing value is kept: it
+ * is the surviving token's own authored value.
+ */
+function remapExactReference(node: unknown, from: string, to: string): unknown {
+  if (typeof node === "string") return node === from ? to : node;
+  if (Array.isArray(node)) {
+    for (let index = 0; index < node.length; index += 1)
+      node[index] = remapExactReference(node[index], from, to);
+    return node;
+  }
+  if (node && typeof node === "object") {
+    const record = node as Record<string, unknown>;
+    const keepExisting = Object.hasOwn(record, from) && Object.hasOwn(record, to);
+    const entries = Object.entries(record)
+      .filter(([key]) => !(keepExisting && key === from))
+      .map(([key, value]) => [key === from ? to : key, remapExactReference(value, from, to)]);
+    for (const key of Object.keys(record)) delete record[key];
+    for (const [key, value] of entries) record[key as string] = value;
+    return record;
+  }
+  return node;
+}
+
+function countExactReferences(node: unknown, reference: string): number {
+  if (typeof node === "string") return node === reference ? 1 : 0;
+  if (Array.isArray(node))
+    return node.reduce<number>((total, item) => total + countExactReferences(item, reference), 0);
+  if (node && typeof node === "object")
+    return Object.entries(node).reduce<number>(
+      (total, [key, value]) =>
+        total + (key === reference ? 1 : 0) + countExactReferences(value, reference),
+      0,
+    );
+  return 0;
+}
+
+/* References to an intensity outside the entities deleted together with it. */
+function intensityExternalReferences(
+  source: StyleflowProjectSource,
+  toneId: string,
+  levelId: string,
+): number {
+  const reference = `color.${toneId}.${levelId}`;
+  const clone = structuredClone(source);
+  clone.colors.onColors = clone.colors.onColors.filter((item) => item.backgroundRef !== reference);
+  clone.colors.surfaces = clone.colors.surfaces.filter(
+    (item) => !(item.toneId === toneId && item.intensity === levelId),
+  );
+  clone.colors.interactions.mappings = clone.colors.interactions.mappings.filter(
+    (item) => item.contextBackgroundRef !== reference,
+  );
+  return countExactReferences(clone, reference);
+}
+
+/* Intensity IDs of a tone that stay referenced outside the tone itself. */
+function toneExternalIntensities(source: StyleflowProjectSource, toneId: string): Set<string> {
+  const clone = structuredClone(source);
+  clone.colors.ramps = clone.colors.ramps.filter((item) => item.id !== toneId);
+  clone.colors.intensityProfiles = clone.colors.intensityProfiles.filter(
+    (item) => item.toneId !== toneId,
+  );
+  clone.colors.onColors = clone.colors.onColors.filter(
+    (item) => !item.backgroundRef.startsWith(`color.${toneId}.`),
+  );
+  clone.colors.surfaces = clone.colors.surfaces.filter((item) => item.toneId !== toneId);
+  clone.colors.interactions.mappings = clone.colors.interactions.mappings.filter(
+    (item) => !item.contextBackgroundRef.startsWith(`color.${toneId}.`),
+  );
+  const prefix = `color.${toneId}.`;
+  const found = new Set<string>();
+  const visit = (node: unknown): void => {
+    if (typeof node === "string") {
+      if (node.startsWith(prefix)) found.add(node.slice(prefix.length));
+    } else if (Array.isArray(node)) node.forEach(visit);
+    else if (node && typeof node === "object")
+      for (const [key, value] of Object.entries(node)) {
+        if (key.startsWith(prefix)) found.add(key.slice(prefix.length));
+        visit(value);
+      }
+  };
+  visit(clone);
+  return found;
+}
+
+function themeDescendants(source: StyleflowProjectSource, themeId: string): Set<string> {
+  const descendants = new Set<string>();
+  let frontier = [themeId];
+  while (frontier.length) {
+    const children = source.themes
+      .filter((theme) => theme.parentId && frontier.includes(theme.parentId))
+      .map((theme) => theme.id)
+      .filter((id) => !descendants.has(id) && id !== themeId);
+    children.forEach((id) => descendants.add(id));
+    frontier = children;
+  }
+  return descendants;
+}
+
+/* A token reference a theme override may target: an existing intensity or ramp stop position. */
+function isResolvableColorReference(source: StyleflowProjectSource, reference: string): boolean {
+  const [kind, toneId, key, ...rest] = reference.split(".");
+  if (kind !== "color" || !toneId || !key || rest.length) return false;
+  if (!source.colors.ramps.some((ramp) => ramp.id === toneId)) return false;
+  if (/^\d{3,4}$/.test(key)) return true;
+  return Boolean(
+    source.colors.intensityProfiles
+      .find((profile) => profile.toneId === toneId)
+      ?.levels.some((level) => level.id === key),
+  );
+}
+
+function assertReplacement(
+  kind: string,
+  deletedId: string,
+  replacementId: string | undefined,
+  candidates: Iterable<string>,
+): void {
+  if (replacementId === undefined) return;
+  if (replacementId === deletedId)
+    throw new Error(`Choose a replacement ${kind} other than "${deletedId}"`);
+  if (![...candidates].includes(replacementId))
+    throw new Error(`Unknown replacement ${kind} "${replacementId}"`);
+}
+
 function toneHasExternalReferences(source: StyleflowProjectSource, toneId: string): boolean {
   const clone = structuredClone(source);
   clone.colors.ramps = clone.colors.ramps.filter((item) => item.id !== toneId);
@@ -599,9 +727,15 @@ export function affectedPaths(operation: DraftOperation): string[] {
     case "delete-font-slot":
       return [`/typography/fontSlots/${operation.fontSlotId}`];
     case "upsert-typography-type":
-      return [`/typography/types/${operation.typographyType.id}`];
+      return [
+        `/typography/types/${operation.typographyType.id}`,
+        `/typography/generator/byType/${operation.typographyType.id}`,
+      ];
     case "delete-typography-type":
-      return [`/typography/types/${operation.typeId}`];
+      return [
+        `/typography/types/${operation.typeId}`,
+        `/typography/generator/byType/${operation.typeId}`,
+      ];
     case "upsert-typography-variant":
       return [`/typography/types/${operation.typeId}/variants/${operation.variant.id}`];
     case "delete-typography-variant":
@@ -700,6 +834,20 @@ export function applyDraftOperations(
             !next.colors.ramps.some((item) => item.id === operation.replacementToneId)
           )
             throw new Error("A valid replacement tone is required");
+          const replacementLevels = new Set(
+            next.colors.intensityProfiles
+              .find((item) => item.toneId === operation.replacementToneId)
+              ?.levels.map((level) => level.id) ?? [],
+          );
+          const missing = [...toneExternalIntensities(next, operation.toneId)].filter(
+            (level) => !/^\d{3,4}$/.test(level) && !replacementLevels.has(level),
+          );
+          if (missing.length)
+            throw new Error(
+              `Replacement tone "${operation.replacementToneId}" has no ${missing
+                .map((level) => `"${level}"`)
+                .join(", ")} intensity used by references to "${operation.toneId}"`,
+            );
           remapToneReferences(next, operation.toneId, operation.replacementToneId);
         } else if (toneHasExternalReferences(next, operation.toneId)) {
           throw new Error(`Tone "${operation.toneId}" is referenced; use Replace & delete`);
@@ -790,11 +938,25 @@ export function applyDraftOperations(
         if (operation.levelId === "base") throw new Error("Base is the required core intensity");
         if (profile.levels.length === 1)
           throw new Error("An intensity profile must keep at least one level");
+        if (!profile.levels.some((item) => item.id === operation.levelId))
+          throw new Error(`Unknown intensity "${operation.levelId}"`);
+        const [side, step] = operation.levelId.split("-");
+        const outer = `${side}-${Number(step) + 1}`;
+        if (profile.levels.some((item) => item.id === outer))
+          throw new Error(
+            `Only the outermost ${side} intensity can be deleted; delete "${outer}" first`,
+          );
+        assertReplacement(
+          "intensity",
+          operation.levelId,
+          operation.replacementLevelId,
+          profile.levels.map((item) => item.id),
+        );
         const ref = `color.${operation.toneId}.${operation.levelId}` as TokenReference;
         const replacement = operation.replacementLevelId
           ? (`color.${operation.toneId}.${operation.replacementLevelId}` as TokenReference)
           : undefined;
-        const external = JSON.stringify(next).split(ref).length > 4;
+        const external = intensityExternalReferences(next, operation.toneId, operation.levelId) > 0;
         if (external && !replacement)
           throw new Error(`Intensity "${operation.levelId}" is referenced; use Replace & delete`);
         next.colors.onColors = next.colors.onColors.filter((item) => item.backgroundRef !== ref);
@@ -802,8 +964,7 @@ export function applyDraftOperations(
           (item) => !(item.toneId === operation.toneId && item.intensity === operation.levelId),
         );
         if (replacement) {
-          const serialized = JSON.stringify(next).replaceAll(ref, replacement);
-          Object.assign(next, JSON.parse(serialized) as StyleflowProjectSource);
+          remapExactReference(next, ref, replacement);
           profile = next.colors.intensityProfiles.find((item) => item.toneId === operation.toneId);
           if (!profile) throw new Error(`Unknown intensity profile "${operation.toneId}"`);
         }
@@ -850,6 +1011,18 @@ export function applyDraftOperations(
       }
       case "delete-theme":
         if (next.themes.length === 1) throw new Error("A project must keep at least one theme");
+        if (operation.reparentChildrenTo !== undefined) {
+          assertReplacement(
+            "parent theme",
+            operation.themeId,
+            operation.reparentChildrenTo,
+            next.themes.map((theme) => theme.id),
+          );
+          if (themeDescendants(next, operation.themeId).has(operation.reparentChildrenTo))
+            throw new Error(
+              `Theme "${operation.reparentChildrenTo}" descends from "${operation.themeId}" and cannot become its children's parent`,
+            );
+        }
         next.themes = next.themes.filter((theme) => theme.id !== operation.themeId);
         for (const theme of next.themes)
           if (theme.parentId === operation.themeId) {
@@ -965,6 +1138,8 @@ export function applyDraftOperations(
       case "set-theme-override": {
         const theme = next.themes.find((item) => item.id === operation.themeId);
         if (!theme) throw new Error(`Unknown theme "${operation.themeId}"`);
+        if (operation.value !== null && !isResolvableColorReference(next, operation.tokenRef))
+          throw new Error(`Token "${operation.tokenRef}" does not exist and cannot be overridden`);
         if (operation.value === null) delete theme.tokenOverrides[operation.tokenRef];
         else theme.tokenOverrides[operation.tokenRef] = operation.value;
         break;
@@ -1011,6 +1186,12 @@ export function applyDraftOperations(
         );
         if (referenced && !operation.replacementRecipeId)
           throw new Error(`Recipe "${operation.recipeId}" is referenced; use Replace & delete`);
+        assertReplacement(
+          "recipe",
+          operation.recipeId,
+          operation.replacementRecipeId,
+          next.colors.interactions.recipes.map((item) => item.id),
+        );
         if (
           operation.replacementRecipeId &&
           !next.colors.interactions.recipes.some(
@@ -1065,6 +1246,12 @@ export function applyDraftOperations(
         );
         if (referenced && !operation.replacementEntryId)
           throw new Error(`Scale entry "${operation.entryId}" is referenced; use Replace & delete`);
+        assertReplacement(
+          "scale entry",
+          operation.entryId,
+          operation.replacementEntryId,
+          entries.map((item) => item.id),
+        );
         if (operation.replacementEntryId)
           for (const recipe of next.layout.recipes)
             for (const values of Object.values(recipe.valuesByBreakpoint))
@@ -1162,6 +1349,12 @@ export function applyDraftOperations(
           throw new Error(
             `Font slot "${operation.fontSlotId}" is referenced; use Replace & delete`,
           );
+        assertReplacement(
+          "font slot",
+          operation.fontSlotId,
+          operation.replacementFontSlotId,
+          next.typography.fontSlots.map((item) => item.id),
+        );
         if (operation.replacementFontSlotId)
           for (const item of next.typography.types)
             if (item.fontSlotId === operation.fontSlotId)
@@ -1187,7 +1380,7 @@ export function applyDraftOperations(
           (item) => item.id === operation.typographyType.id,
           operation.typographyType,
         );
-        if (!exists)
+        if (!exists) {
           for (const variant of operation.typographyType.variants)
             for (const weight of next.typography.weights.filter((item) =>
               operation.typographyType.enabledWeightIds.includes(item.id),
@@ -1196,14 +1389,25 @@ export function applyDraftOperations(
                 createTypographyRecipe(next, operation.typographyType.id, variant.id, weight.id),
               );
             }
+        }
+        if (!next.typography.generator.byType[operation.typographyType.id])
+          next.typography.generator = completeTypographyGeneratorSettings(next);
         break;
       }
       case "delete-typography-type": {
         if (next.typography.types.length === 1)
           throw new Error("Typography must keep at least one type");
-        const referenced = next.typography.recipes.some((item) => item.tyId === operation.typeId);
+        const referenced =
+          next.typography.recipes.some((item) => item.tyId === operation.typeId) ||
+          next.typography.tagMappings.some((item) => item.tyId === operation.typeId);
         if (referenced && !operation.replacementTypeId)
           throw new Error(`Type "${operation.typeId}" is referenced; use Replace & delete`);
+        assertReplacement(
+          "type",
+          operation.typeId,
+          operation.replacementTypeId,
+          next.typography.types.map((item) => item.id),
+        );
         if (operation.replacementTypeId) {
           const replacementType = next.typography.types.find(
             (item) => item.id === operation.replacementTypeId,
@@ -1230,6 +1434,7 @@ export function applyDraftOperations(
         next.typography.types = next.typography.types.filter(
           (item) => item.id !== operation.typeId,
         );
+        delete next.typography.generator.byType[operation.typeId];
         next.typography.recipes = next.typography.recipes.filter(
           (item) => item.tyId !== operation.typeId || Boolean(operation.replacementTypeId),
         );
@@ -1258,8 +1463,17 @@ export function applyDraftOperations(
         const recipes = next.typography.recipes.filter(
           (item) => item.tyId === operation.typeId && item.variantId === operation.variantId,
         );
-        if (recipes.length && !operation.replacementVariantId)
+        const mapped = next.typography.tagMappings.some(
+          (item) => item.tyId === operation.typeId && item.variantId === operation.variantId,
+        );
+        if ((recipes.length || mapped) && !operation.replacementVariantId)
           throw new Error(`Variant "${operation.variantId}" is referenced; use Replace & delete`);
+        assertReplacement(
+          "variant",
+          operation.variantId,
+          operation.replacementVariantId,
+          type.variants.map((item) => item.id),
+        );
         if (operation.replacementVariantId)
           for (const recipe of recipes)
             remapTypographyRecipe(
@@ -1300,8 +1514,17 @@ export function applyDraftOperations(
         const recipes = next.typography.recipes.filter(
           (item) => item.weightId === operation.weightId,
         );
-        if (recipes.length && !operation.replacementWeightId)
+        const mapped = next.typography.tagMappings.some(
+          (item) => item.weightId === operation.weightId,
+        );
+        if ((recipes.length || mapped) && !operation.replacementWeightId)
           throw new Error(`Weight "${operation.weightId}" is referenced; use Replace & delete`);
+        assertReplacement(
+          "weight",
+          operation.weightId,
+          operation.replacementWeightId,
+          next.typography.weights.map((item) => item.id),
+        );
         if (operation.replacementWeightId)
           for (const recipe of recipes)
             remapTypographyRecipe(
@@ -1324,7 +1547,10 @@ export function applyDraftOperations(
                 ? operation.replacementWeightId
                 : weightId,
             )
-            .filter((weightId) => weightId !== operation.weightId);
+            .filter(
+              (weightId, index, list) =>
+                weightId !== operation.weightId && list.indexOf(weightId) === index,
+            );
         for (const mapping of Object.values(next.settings.targets.figmaFontMappings ?? {}))
           delete mapping.stylesByWeight[operation.weightId];
         dedupeTypographyRecipes(next);

@@ -692,6 +692,17 @@ function validateTypography(source: StyleflowProjectSource): Diagnostic[] {
     (left, right) => left.order - right.order,
   );
   for (const [typeIndex, type] of source.typography.types.entries()) {
+    if (!source.typography.generator.byType[type.id])
+      diagnostics.push({
+        code: "SF_TYPOGRAPHY_GENERATOR_SETTINGS_MISSING",
+        severity: "warning",
+        blocking: false,
+        path: `/typography/generator/byType/${type.id}`,
+        themeIds: [],
+        message: `Type "${type.id}" is missing typography generator settings.`,
+        suggestion:
+          "Review the endpoints recovered from current recipes and apply the generator diff.",
+      });
     if (!fontSlotIds.has(type.fontSlotId))
       diagnostics.push(
         problem(
@@ -832,7 +843,9 @@ function validateTypography(source: StyleflowProjectSource): Diagnostic[] {
               `Variable axis "${axisTag}" is not exposed by font slot "${slot.id}".`,
             ),
           );
-        else if (!matching.some((axis) => responsive.value >= axis.min && responsive.value <= axis.max))
+        else if (
+          !matching.some((axis) => responsive.value >= axis.min && responsive.value <= axis.max)
+        )
           diagnostics.push(
             problem(
               "SF_TYPOGRAPHY_AXIS_VALUE_OUT_OF_RANGE",
@@ -854,7 +867,10 @@ function validateTypography(source: StyleflowProjectSource): Diagnostic[] {
           `Tag "${mapping.tag}" references missing type "${mapping.tyId}".`,
         ),
       );
-    if (mapping.variantId && (!type || !type.variants.some((item) => item.id === mapping.variantId)))
+    if (
+      mapping.variantId &&
+      (!type || !type.variants.some((item) => item.id === mapping.variantId))
+    )
       diagnostics.push(
         problem(
           "SF_TYPOGRAPHY_TAG_VARIANT_MISSING",
